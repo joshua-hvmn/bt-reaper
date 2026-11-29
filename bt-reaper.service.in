@@ -1,0 +1,13 @@
+[Unit]
+Description=Power off Bluetooth after a timeout
+Documentation=https://github.com/joshua-hvmn/bt-reaper
+
+[Service]
+Type=simple
+ExecStart="@BINDIR@/bt-reaper" run
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

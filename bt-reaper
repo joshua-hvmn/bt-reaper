@@ -1,0 +1,336 @@
+#!/bin/sh
+# bt-reaper - power off Bluetooth automatically after a timeout.
+#
+# Runs as a systemd user service (bt-reaper.service, see `bt-reaper enable`).
+# Settings live in ~/.config/bt-reaper/config and are re-read on every check,
+# so `bt-reaper set ...` takes effect without restarting anything.
+
+set -u
+
+PROG='bt-reaper'
+BTREAPER_VERSION='@VERSION@' # filled in by `make`
+CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/bt-reaper
+CONF=$CONF_DIR/config
+STATE_DIR=${XDG_RUNTIME_DIR:-/tmp}/bt-reaper
+STATE=$STATE_DIR/since   # when the current countdown started (epoch seconds)
+WARNED=$STATE_DIR/warned # the countdown (its start) already warned about
+UNIT_NAME='bt-reaper.service'
+
+DEF_TIMEOUT=30
+DEF_MODE=idle
+DEF_INTERVAL=30
+DEF_NOTIFY=yes
+
+usage() {
+    cat <<EOF
+Usage: $PROG <command> [args]
+
+Commands:
+  status               Show settings, Bluetooth state and time left
+  config               Print current settings
+  set <key> <value>    Change a setting (applies at the next check)
+  reset                Restart the countdown (keep Bluetooth on longer)
+  enable | disable     Turn auto-off on or off (starts/stops $UNIT_NAME)
+  run [--once]         Run the watcher in the foreground (used by systemd);
+                       --once does a single check and exits
+  version              Print the version
+  help                 Show this help
+
+Settings:
+  timeout   minutes before power-off: 30, 60, 45m, 1h     (default $DEF_TIMEOUT)
+  mode      idle   - count from when the last device disconnects; a
+                     connection cancels the countdown (default)
+            always - count from power-on, even with devices connected
+  interval  seconds between checks, 5-3600                 (default $DEF_INTERVAL)
+  notify    yes|no - warn ~1 min before, and notify at power-off
+
+Examples:
+  $PROG set timeout 60
+  $PROG set mode always
+EOF
+}
+
+die() {
+    printf '%s: %s\n' "$PROG" "$*" >&2
+    exit 1
+}
+log() { printf '%s\n' "$*" >&2; }
+
+version() {
+    case $BTREAPER_VERSION in
+    '@'*) # not built: running from a checkout
+        _vf=$(dirname -- "$0")/VERSION
+        if [ -r "$_vf" ]; then tr -d '[:space:]' <"$_vf"; else printf unknown; fi
+        echo
+        ;;
+    *) printf '%s\n' "$BTREAPER_VERSION" ;;
+    esac
+}
+
+# Non-negative integer without leading zeros (avoids octal surprises).
+is_uint() {
+    case $1 in '' | *[!0-9]* | 0?*) return 1 ;; esac
+}
+
+# normalize <key> <value> -> prints the canonical value, or fails.
+normalize() {
+    case $1 in
+    timeout)
+        _v=$2
+        case $_v in
+        *h)
+            _v=${_v%h}
+            is_uint "$_v" || return 1
+            _v=$((_v * 60))
+            ;;
+        *m)
+            _v=${_v%m}
+            is_uint "$_v" || return 1
+            ;;
+        *) is_uint "$_v" || return 1 ;;
+        esac
+        [ "$_v" -ge 1 ] && [ "$_v" -le 1440 ] || return 1
+        printf '%s\n' "$_v"
+        ;;
+    interval)
+        is_uint "$2" && [ "$2" -ge 5 ] && [ "$2" -le 3600 ] || return 1
+        printf '%s\n' "$2"
+        ;;
+    mode)
+        case $2 in idle | always) printf '%s\n' "$2" ;; *) return 1 ;; esac
+        ;;
+    notify)
+        case $2 in yes | no) printf '%s\n' "$2" ;; *) return 1 ;; esac
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+load_config() {
+    TIMEOUT=$DEF_TIMEOUT MODE=$DEF_MODE INTERVAL=$DEF_INTERVAL NOTIFY=$DEF_NOTIFY
+    [ -r "$CONF" ] || return 0
+    while IFS='= ' read -r _k _val || [ -n "$_k" ]; do
+        case $_k in
+        '' | '#'*) continue ;;
+        TIMEOUT | MODE | INTERVAL | NOTIFY) ;;
+        *)
+            log "config: unknown key '$_k'"
+            continue
+            ;;
+        esac
+        _lk=$(printf '%s' "$_k" | tr '[:upper:]' '[:lower:]')
+        if ! _n=$(normalize "$_lk" "$_val"); then
+            log "config: bad $_k '$_val', using default"
+            continue
+        fi
+        case $_k in
+        TIMEOUT) TIMEOUT=$_n ;;
+        MODE) MODE=$_n ;;
+        INTERVAL) INTERVAL=$_n ;;
+        NOTIFY) NOTIFY=$_n ;;
+        esac
+    done <"$CONF"
+}
+
+# Write atomically so the watcher never reads a half-written file.
+write_config() {
+    mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
+    _tmp=$CONF.tmp.$$
+    cat >"$_tmp" <<EOF || die "cannot write $CONF"
+# bt-reaper settings - change with: bt-reaper set <key> <value>
+TIMEOUT=$TIMEOUT
+MODE=$MODE
+INTERVAL=$INTERVAL
+NOTIFY=$NOTIFY
+EOF
+    mv -f "$_tmp" "$CONF" || die "cannot write $CONF"
+}
+
+bt_powered() { bluetoothctl show 2>/dev/null | grep -q 'Powered: yes'; }
+bt_connected() { bluetoothctl devices Connected 2>/dev/null | grep -c '^Device '; }
+
+fmt_left() { printf '%dm %02ds' $(($1 / 60)) $(($1 % 60)); }
+
+notify() {
+    [ "$NOTIFY" = yes ] || return 0
+    command -v notify-send >/dev/null 2>&1 || return 0
+    notify-send -a "$PROG" -i bluetooth "$1" "$2" >/dev/null 2>&1
+}
+
+clear_countdown() { rm -f "$STATE" "$WARNED"; }
+
+# One check. All state is in $STATE_DIR, so a restart (or --once) picks up
+# where the last check left off.
+tick() {
+    load_config
+    now=$(date +%s)
+    if ! bt_powered; then
+        clear_countdown
+        return 0
+    fi
+    if [ "$MODE" = idle ] && [ "$(bt_connected)" -gt 0 ]; then
+        clear_countdown # in use: the countdown starts over once it's idle
+        return 0
+    fi
+
+    since=$(cat "$STATE" 2>/dev/null)
+    if ! is_uint "$since"; then
+        since=$now
+        printf '%s\n' "$since" >"$STATE"
+    fi
+    left=$((since + TIMEOUT * 60 - now))
+    warn_at=$INTERVAL
+    [ "$warn_at" -lt 60 ] && warn_at=60
+
+    if [ "$left" -le 0 ]; then
+        if bluetoothctl power off >/dev/null 2>&1; then
+            clear_countdown
+            if [ "$MODE" = idle ]; then
+                msg="No devices connected for $TIMEOUT min."
+            else
+                msg="On for $TIMEOUT min."
+            fi
+            log "powered off: $msg"
+            notify "Bluetooth turned off" "$msg"
+        else
+            log "failed to power off Bluetooth, will retry"
+        fi
+    elif [ "$left" -le "$warn_at" ] && [ "$(cat "$WARNED" 2>/dev/null)" != "$since" ]; then
+        notify "Bluetooth turning off soon" \
+            "In about $(fmt_left "$left"). Run 'bt-reaper reset' to keep it on."
+        printf '%s\n' "$since" >"$WARNED"
+    fi
+}
+
+cmd_run() {
+    once=
+    case ${1:-} in
+    '') ;;
+    --once) once=1 ;;
+    *) die "usage: $PROG run [--once]" ;;
+    esac
+    command -v bluetoothctl >/dev/null 2>&1 ||
+        die "bluetoothctl not found (on Arch: pacman -S bluez-utils)"
+    mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+    if [ -n "$once" ]; then
+        tick
+        return 0
+    fi
+    clear_countdown
+    log "started ($PROG $(version))"
+    while :; do
+        tick
+        sleep "$INTERVAL"
+    done
+}
+
+cmd_status() {
+    load_config 2>/dev/null
+    svc=$(systemctl --user is-active "$UNIT_NAME" 2>/dev/null)
+    en=$(systemctl --user is-enabled "$UNIT_NAME" 2>/dev/null)
+
+    n=0
+    if bt_powered; then
+        n=$(bt_connected)
+        bt="on, $n device(s) connected"
+        on=1
+    else
+        bt=off
+        on=
+    fi
+
+    if [ "$svc" != active ]; then
+        off_in="- (service not running)"
+    elif [ -z "$on" ]; then
+        off_in="- (Bluetooth is off)"
+    elif [ "$MODE" = idle ] && [ "$n" -gt 0 ]; then
+        off_in="- (device connected; $TIMEOUT min after it disconnects)"
+    else
+        since=$(cat "$STATE" 2>/dev/null)
+        if is_uint "$since"; then
+            left=$((since + TIMEOUT * 60 - $(date +%s)))
+            [ "$left" -lt 0 ] && left=0
+            off_in=$(fmt_left "$left")
+        else
+            off_in="countdown starts at the next check"
+        fi
+    fi
+
+    printf 'service    %s (%s)\n' "${svc:-unknown}" "${en:-not installed}"
+    printf 'bluetooth  %s\n' "$bt"
+    printf 'off in     %s\n' "$off_in"
+    printf 'timeout    %s min\n' "$TIMEOUT"
+    printf 'mode       %s\n' "$MODE"
+    printf 'interval   %ss\n' "$INTERVAL"
+    printf 'notify     %s\n' "$NOTIFY"
+}
+
+cmd_config() {
+    load_config
+    printf 'timeout=%s\nmode=%s\ninterval=%s\nnotify=%s\n' \
+        "$TIMEOUT" "$MODE" "$INTERVAL" "$NOTIFY"
+}
+
+cmd_set() {
+    [ $# -eq 2 ] || die "usage: $PROG set <timeout|mode|interval|notify> <value>"
+    case $1 in
+    timeout | mode | interval | notify) ;;
+    *) die "unknown setting '$1' (timeout, mode, interval, notify)" ;;
+    esac
+    val=$(normalize "$1" "$2") || die "invalid value for $1: '$2' (see '$PROG help')"
+    load_config
+    case $1 in
+    timeout) TIMEOUT=$val ;;
+    mode) MODE=$val ;;
+    interval) INTERVAL=$val ;;
+    notify) NOTIFY=$val ;;
+    esac
+    write_config
+    echo "$1 = $val"
+}
+
+cmd_reset() {
+    mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+    date +%s >"$STATE"
+    load_config
+    echo "Countdown restarted: $TIMEOUT min."
+}
+
+need_unit() {
+    systemctl --user cat "$UNIT_NAME" >/dev/null 2>&1 ||
+        die "$UNIT_NAME not found; install bt-reaper with 'make install' or your package manager"
+}
+
+cmd_enable() {
+    need_unit
+    [ -f "$CONF" ] || {
+        load_config
+        write_config
+    }
+    systemctl --user enable --now "$UNIT_NAME" || die "could not start $UNIT_NAME"
+    echo "Auto-off enabled. Check it with: $PROG status"
+}
+
+cmd_disable() {
+    need_unit
+    systemctl --user disable --now "$UNIT_NAME" || die "could not stop $UNIT_NAME"
+    echo "Auto-off disabled."
+}
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+case $cmd in
+run) cmd_run "$@" ;;
+status) cmd_status ;;
+config) cmd_config ;;
+set) cmd_set "$@" ;;
+reset) cmd_reset ;;
+enable) cmd_enable ;;
+disable) cmd_disable ;;
+version | --version) echo "$PROG $(version)" ;;
+help | -h | --help) usage ;;
+*)
+    usage >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# bluetoothctl for the unit tests: one controller, with its power and its
+# connected devices kept in $MOCK_BT_DIR, answering the calls bt-reaper makes the
+# way bluez 5.65+ does. Every call is logged to $MOCK_LOG; anything else fails
+# loudly, so bt-reaper can't come to depend on a call nothing tested.
+#
+#   $MOCK_BT_DIR/powered          present: the controller is powered
+#   $MOCK_BT_DIR/connected        how many devices are connected (default 0)
+#   $MOCK_BT_DIR/no-controller    present: there's no adapter at all
+#   $MOCK_BT_DIR/power-off-fails  present: `power off` fails
+
+echo "bluetoothctl $*" >>"$MOCK_LOG"
+d=$MOCK_BT_DIR
+
+if [[ -f $d/no-controller ]]; then
+    echo "No default controller available"
+    exit 1
+fi
+
+case "$*" in
+show)
+    if [[ -f $d/powered ]]; then p=yes s=on; else p=no s=off; fi
+    printf 'Controller 00:11:22:33:44:55 (public)\n'
+    printf '\tName: test\n\tPowered: %s\n\tPowerState: %s\n' "$p" "$s"
+    ;;
+"devices Connected")
+    n=$(cat "$d/connected" 2>/dev/null || echo 0)
+    for ((i = 1; i <= n; i++)); do
+        printf 'Device AA:BB:CC:DD:EE:%02d Test device %d\n' "$i" "$i"
+    done
+    ;;
+"power off")
+    if [[ -f $d/power-off-fails ]]; then
+        echo "Failed to set power off: org.bluez.Error.Failed"
+        exit 1
+    fi
+    rm -f "$d/powered"
+    echo "Changing power off succeeded"
+    ;;
+*)
+    echo "mock bluetoothctl: unexpected call: $*" >&2
+    exit 64
+    ;;
+esac

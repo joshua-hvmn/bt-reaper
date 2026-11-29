@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# systemctl for the unit tests: only `systemctl --user`, for one unit, with its
+# state kept in $MOCK_SD_DIR (unit: installed, enabled, active). Every call
+# is logged to $MOCK_LOG.
+
+echo "systemctl $*" >>"$MOCK_LOG"
+d=$MOCK_SD_DIR
+
+if [[ ${1:-} != --user ]]; then
+    echo "mock systemctl: bt-reaper must only use the user manager: $*" >&2
+    exit 64
+fi
+shift
+
+case "$1" in
+cat)
+    [[ -f $d/unit ]]
+    ;;
+is-active)
+    if [[ -f $d/active ]]; then echo active; else
+        echo inactive
+        exit 3
+    fi
+    ;;
+is-enabled)
+    if [[ ! -f $d/unit ]]; then
+        echo "Failed to get unit file state for $2: No such file or directory" >&2
+        exit 1
+    elif [[ -f $d/enabled ]]; then echo enabled; else
+        echo disabled
+        exit 1
+    fi
+    ;;
+enable)
+    [[ $2 == --now ]] && touch "$d/active"
+    touch "$d/enabled"
+    ;;
+disable)
+    [[ $2 == --now ]] && rm -f "$d/active"
+    rm -f "$d/enabled"
+    ;;
+*)
+    echo "mock systemctl: unexpected call: --user $*" >&2
+    exit 64
+    ;;
+esac

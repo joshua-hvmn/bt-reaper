@@ -1,0 +1,8 @@
+# Build
+build/
+bt-reaper-*.tar.gz
+bt-reaper-*.tar.gz.sha256
+
+# Operating System
+.DS_Store
+thumbs.db

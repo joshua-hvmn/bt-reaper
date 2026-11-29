@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# notify-send for the unit tests: logs the notification instead of showing it.
+echo "notify-send $*" >>"$MOCK_LOG"
