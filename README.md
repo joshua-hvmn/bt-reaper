@@ -90,6 +90,25 @@ release's `PKGBUILD` is signed with the same key: `gpg --verify PKGBUILD.sig PKG
 
 Build provenance: `gh attestation verify bt-reaper-${VERSION}.tar.gz --repo joshua-hvmn/bt-reaper`.
 
+**Signing subkey**, used only for this repository's releases:
+
+```
+2C37 6393 CE5E FF56 7752  C9C4 A03F 0800 C5A7 8B30
+```
+
+gpg's "using EDDSA key" line names the signing subkey. Its binding signature names this
+repository, so a release signed by another project's subkey doesn't pass for this one's:
+
+```sh
+gpg --list-options show-notations --check-sigs 4474376DA30B98D6FC34D217348CC5A7E89CC1CD
+# under the subkey, below its "sig!" (a good signature, checked):
+#   Signature notation: signs-for@joshua-hvmn.github.io=https://github.com/joshua-hvmn/bt-reaper
+```
+
+**verifying with gh-release-key** (gh extension install joshua-hvmn/gh-release-key)
+
+`gh release-key verify joshua-hvmn/bt-reaper bt-reaper-vX.Y.Z.tar.gz --master 4474376DA30B98D6FC34D217348CC5A7E89CC1CD`
+
 ## Usage
 
 ```sh
@@ -117,12 +136,12 @@ notify     yes
 
 ### Settings
 
-| Setting    | Values                  | Default | What it does                                                        |
-| ---------- | ----------------------- | ------- | ------------------------------------------------------------------- |
-| `timeout`  | 1-1440 (`45m`, `1h`)    | `30`    | Minutes until Bluetooth is turned off                               |
-| `mode`     | `idle`, `always`        | `idle`  | `idle` counts from the last disconnect; `always` from power-on      |
-| `interval` | 5-3600                  | `30`    | Seconds between checks; it can turn off up to this late             |
-| `notify`   | `yes`, `no`             | `yes`   | A warning in the last minute (or interval), and a notice at the end |
+| Setting    | Values               | Default | What it does                                                        |
+| ---------- | -------------------- | ------- | ------------------------------------------------------------------- |
+| `timeout`  | 1-1440 (`45m`, `1h`) | `30`    | Minutes until Bluetooth is turned off                               |
+| `mode`     | `idle`, `always`     | `idle`  | `idle` counts from the last disconnect; `always` from power-on      |
+| `interval` | 5-3600               | `30`    | Seconds between checks; it can turn off up to this late             |
+| `notify`   | `yes`, `no`          | `yes`   | A warning in the last minute (or interval), and a notice at the end |
 
 They're kept in `~/.config/bt-reaper/config`, which you can also edit by hand:
 
